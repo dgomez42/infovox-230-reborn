@@ -27,6 +27,15 @@ typedef struct {
     int have;                           /* prev holds a frame */
     int n, j;                           /* sub-frames of this frame, done so far */
     int tot, acc;                       /* samples of this frame; spread over sub-frames */
+    /* continuous pitch for slow frames: F0 glides sample by sample, and each
+       glottal impulse falls at its exact (fractional) time, split over two samples */
+    int smooth;                         /* this frame glides its pitch */
+    long f0a, f0b;                      /* F0 frame values at the start and the end */
+    long pos;                           /* samples into the frame */
+    uint32_t ph;                        /* impulse phase, 2^32 = one half period */
+    long g1, g2;                        /* F0 through two one-pole smoothers (x 4096), so the
+                                           contour bends instead of turning corners at frames */
+    int32_t carry;                      /* part of the last impulse for the next sample */
 } SynthX;
 #define SX(s) ((SynthX *)(s))
 
@@ -221,6 +230,7 @@ short synt_generate(Synth *s, void *buf, short n)
             if (frame == NULL) {
                 s->frame_left = (short)-s->frame_left;
                 SX(s)->have = 0;
+                SX(s)->smooth = 0;
             } else if (s->frame_rate < 100 && s->half_rate == 0) {
                 SynthX *x = SX(s);
                 int sub = s->fs / 100;
@@ -229,6 +239,12 @@ short synt_generate(Synth *s, void *buf, short n)
                 if (x->n < 1) x->n = 1;
                 memcpy(x->cur, frame, sizeof x->cur);
                 if (!x->have) memcpy(x->prev, x->cur, sizeof x->prev);
+                {
+                    long a = map_get(s->tab, x->prev, P_F0), b = map_get(s->tab, x->cur, P_F0);
+                    if (!x->smooth) { x->ph = 0; x->carry = 0; x->g1 = x->g2 = a * 4096; }
+                    x->smooth = a > 9 && b > 9 && s->type == 0;
+                    x->f0a = a; x->f0b = b; x->pos = 0;
+                }
                 x->j = 1; x->acc = 0;
                 for (k = 1; k < RS_NP; k++)
                     x->vec[k] = (short)(x->prev[k] + ((long)(x->cur[k] - x->prev[k])) / x->n);
@@ -242,6 +258,7 @@ short synt_generate(Synth *s, void *buf, short n)
                 memcpy(SX(s)->prev, frame, sizeof SX(s)->prev);
                 SX(s)->have = 1;
                 SX(s)->j = SX(s)->n = 0;
+                SX(s)->smooth = 0;
             }
         }
         if (s->frame_left > 0) {
@@ -583,12 +600,35 @@ static int samples_mode0(Synth *s, short *buf, short n, int fric_shift, int out_
         uint16_t nz;
 
         /* impulse source */
+        if (SX(s)->smooth) {
+            SynthX *xs = SX(s);
+            long tot = xs->tot > 0 ? xs->tot : 1, tau = tot / 2 > 1 ? tot / 2 : 1;
+            long f0 = xs->f0a * 4096 + ((xs->f0b - xs->f0a) * 4096 * xs->pos) / tot;
+            uint32_t inc;
+            xs->g1 += (f0 - xs->g1) / tau;
+            xs->g2 += (xs->g1 - xs->g2) / tau;
+            f0 = xs->g2 > 10 * 4096 ? xs->g2 : 10 * 4096;
+            inc = (uint32_t)(((uint64_t)f0 << 33) / 4096 / (uint32_t)s->fs);   /* half periods per sample */
+            uint32_t old = xs->ph;
+            imp = xs->carry;
+            xs->carry = 0;
+            xs->ph = old + inc;
+            if (xs->ph < old) {                 /* wrapped: the impulse fell inside this sample */
+                int32_t part = (int32_t)(((uint64_t)xs->ph * 0x7fff) / inc);   /* share for the next sample */
+                if (part > 0x7fff) part = 0x7fff;
+                imp += 0x7fff - part;
+                xs->carry = part;
+            }
+            xs->pos++;
+            cnt = 0;
+        } else {
         cnt = st->pcount + 1;
         if (cnt >= c->half_period) {
             imp = 0x7fff;
             cnt = 0;
         }
         st->pcount = cnt;
+        }
 
         /* 16-bit Galois LFSR noise */
         nz = (uint16_t)(st->noise << 1);

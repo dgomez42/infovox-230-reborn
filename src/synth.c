@@ -15,6 +15,21 @@
 #include <string.h>
 #include "synth.h"
 
+/* Smooth slow speech (not in the original DLL).  Below 100 frames/s the
+ * original holds every frame's parameters for its whole, longer duration, so
+ * pitch, formants and amplitudes move in steps.  Here a slow frame is played
+ * as sub-frames of the normal 10 ms length, gliding from the previous frame's
+ * parameters to this one's.  At 100 frames/s and faster nothing changes. */
+#define RS_NP 28                        /* frame words that can be parameters */
+typedef struct {
+    Synth s;                            /* must stay first */
+    short prev[RS_NP], cur[RS_NP], vec[RS_NP];
+    int have;                           /* prev holds a frame */
+    int n, j;                           /* sub-frames of this frame, done so far */
+    int tot, acc;                       /* samples of this frame; spread over sub-frames */
+} SynthX;
+#define SX(s) ((SynthX *)(s))
+
 /* floating-point constants (.rdata), values exactly as stored */
 #define K_LP0     (-1256.63706144)   /* 0x10040fd0: -2pi*200 */
 #define K_ONE     1.0                /* 0x10040fd8 */
@@ -99,6 +114,7 @@ int synt_ctrl(Synth *s, short cmd, void *arg)
         break;
     case 0x0f:
         s->frame_left = 0;
+        SX(s)->j = SX(s)->n = 0;
         break;
     case 0x10:
         s->sample_fmt = v;
@@ -131,7 +147,7 @@ int synt_create(Synth **out, short type)
     Synth *s;
     int r;
 
-    s = mem_calloc(1, sizeof(Synth));   /* 0x3c */
+    s = mem_calloc(1, sizeof(SynthX));  /* 0x3c in the DLL; SynthX adds the smoothing state */
     if (s == NULL)
         return -2;
     s->started = 0;
@@ -184,15 +200,49 @@ short synt_generate(Synth *s, void *buf, short n)
 
     s->produced = 0;
     do {
-        if (s->frame_left == 0 || s->started == 0) {
+        if ((s->frame_left == 0 || s->started == 0) && SX(s)->j < SX(s)->n) {
+            /* the next sub-frame of a slow frame */
+            SynthX *x = SX(s);
+            int i, len;
+            x->j++;
+            for (i = 1; i < RS_NP; i++)
+                x->vec[i] = (short)(x->prev[i] + ((long)(x->cur[i] - x->prev[i]) * x->j) / x->n);
+            x->vec[0] = x->cur[0];
+            len = (x->tot * x->j) / x->n - x->acc;
+            x->acc += len;
+            s->frame_left = (short)len;
+            s->frame_fn(s, x->vec);
+            if (x->j == x->n) { memcpy(x->prev, x->cur, sizeof x->prev); x->have = 1; }
+        } else if (s->frame_left == 0 || s->started == 0) {
             s->frame_left = (short)(s->fs / s->frame_rate);
             if (s->half_rate != 0)
                 s->frame_left = (short)(s->frame_left << 1);
             frame = s->get_frame(s->get_frame_arg);
-            if (frame == NULL)
+            if (frame == NULL) {
                 s->frame_left = (short)-s->frame_left;
-            else
+                SX(s)->have = 0;
+            } else if (s->frame_rate < 100 && s->half_rate == 0) {
+                SynthX *x = SX(s);
+                int sub = s->fs / 100;
+                x->tot = s->frame_left;
+                x->n = (x->tot + sub / 2) / sub;
+                if (x->n < 1) x->n = 1;
+                memcpy(x->cur, frame, sizeof x->cur);
+                if (!x->have) memcpy(x->prev, x->cur, sizeof x->prev);
+                x->j = 1; x->acc = 0;
+                for (k = 1; k < RS_NP; k++)
+                    x->vec[k] = (short)(x->prev[k] + ((long)(x->cur[k] - x->prev[k])) / x->n);
+                x->vec[0] = x->cur[0];
+                x->acc = x->tot / x->n;
+                s->frame_left = (short)x->acc;
+                s->frame_fn(s, x->vec);
+                if (x->n == 1) { memcpy(x->prev, x->cur, sizeof x->prev); x->have = 1; }
+            } else {
                 s->frame_fn(s, frame);
+                memcpy(SX(s)->prev, frame, sizeof SX(s)->prev);
+                SX(s)->have = 1;
+                SX(s)->j = SX(s)->n = 0;
+            }
         }
         if (s->frame_left > 0) {
             k = s->frame_left;
